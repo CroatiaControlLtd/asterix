@@ -38,12 +38,16 @@ public:
 
     ~InputParser() { if (m_pDefinition) delete m_pDefinition; }
 
-    AsterixData *parsePacket(const unsigned char *m_pBuffer, unsigned int m_nBufferSize, double nTimestamp = 0.0);
+    AsterixData *parsePacket(const unsigned char *m_pBuffer, unsigned int m_nBufferSize, double nTimestamp = 0.0, unsigned int nIP = 0);
 
     DataBlock *parse_next_data_block(const unsigned char *m_pData, unsigned int &m_nPos, unsigned int m_nBufferSize,
-                                     double nTimestamp, unsigned int &m_nDataLength);
+                                     double nTimestamp, unsigned int nIP, unsigned int &m_nDataLength);
 
     std::string printDefinition();
+
+    std::string printSqlSchema() { return m_pDefinition->printSqlSchema(); }
+
+    bool filterOutHeader(int cat, const char *name) { return m_pDefinition->filterOutHeader(cat, name); }
 
     bool filterOutItem(int cat, std::string item, const char *name);
 

@@ -26,10 +26,14 @@
 #include "Tracer.h"
 #include "Utils.h"
 #include "asterixformat.hxx"
+#include "SqlSchema.h"
+#include <vector>
 
-DataRecord::DataRecord(Category *cat, int nID, unsigned long len, const unsigned char *data, double nTimestamp)
+extern bool gFiltering;
+
+DataRecord::DataRecord(Category *cat, int nID, unsigned long len, const unsigned char *data, double nTimestamp, unsigned int nIP)
         : m_pCategory(cat), m_nID(nID), m_nLength(len), m_nFSPECLength(0), m_pFSPECData(NULL), m_nTimestamp(nTimestamp),
-          m_nCrc(0), m_pHexData(NULL), m_bFormatOK(false) {
+          m_nIP(nIP), m_nCrc(0), m_pHexData(NULL), m_bFormatOK(false) {
     const unsigned char *m_pItemDataStart = data;
     long nUnparsed = len;
 
@@ -39,7 +43,9 @@ DataRecord::DataRecord(Category *cat, int nID, unsigned long len, const unsigned
         return;
     }
 
-    // parse FSPEC
+    // parse FSPEC: descriptions of the items present, in record order
+    std::vector<DataItemDescription *> itemDescs;
+    itemDescs.reserve(16);
     unsigned int nFSPEC = 0;
     int nFRN = 1;
     bool lastFSPEC = false;
@@ -50,11 +56,9 @@ DataRecord::DataRecord(Category *cat, int nID, unsigned long len, const unsigned
 
         while (bitmask > 1) {
             if (FSPEC & bitmask) {
-                DataItemDescription *dataitemdesc = m_pCategory->getDataItemDescription(
-                        pUAP->getDataItemIDByUAPfrn(nFRN));
+                DataItemDescription *dataitemdesc = pUAP->getDataItemDescriptionByUAPfrn(m_pCategory, nFRN);
                 if (dataitemdesc) {
-                    DataItem *di = new DataItem(dataitemdesc);
-                    m_lDataItems.push_back(di);
+                    itemDescs.push_back(dataitemdesc);
                 } else {
                     Tracer::Error("Description of UAP FRN %d in category %03d not found", nFRN, m_pCategory->m_id);
                     return;
@@ -81,22 +85,33 @@ DataRecord::DataRecord(Category *cat, int nID, unsigned long len, const unsigned
 
     bool errorReported = false;
 
-    // parse DataItems
-    std::list<DataItem *>::iterator it;
-    for (it = m_lDataItems.begin(); it != m_lDataItems.end(); it++) {
-        DataItem *di = (DataItem *) (*it);
+    // parse DataItems. When filtering (-LF), an item with no field in the filter prints nothing: only its
+    // length is read, to step over it, and no DataItem (nor copy of its bytes) is made.
+    size_t nItem;
+    for (nItem = 0; nItem < itemDescs.size(); nItem++) {
+        DataItemDescription *desc = itemDescs[nItem];
 
-        if (di->m_pDescription == NULL || di->m_pDescription->m_pFormat == NULL) {
-            Tracer::Error("DataItem format not defined for CAT%03d/I%s", cat->m_id,
-                          di->m_pDescription->m_strID.c_str());
+        if (desc->m_pFormat == NULL) {
+            Tracer::Error("DataItem format not defined for CAT%03d/I%s", cat->m_id, desc->m_strID.c_str());
             errorReported = true;
             break;
         }
 
-        long usedbytes = di->parse(m_pItemDataStart, nUnparsed);
+        long usedbytes;
+        if (gFiltering && !desc->m_bFiltered) {
+            usedbytes = DataItem::getLength(desc, m_pItemDataStart, nUnparsed);
+        } else {
+            DataItem *di = new DataItem(desc);
+            di->m_nOffset = (long) (m_pItemDataStart - data) - (long) m_nFSPECLength;
+            usedbytes = di->parse(m_pItemDataStart, nUnparsed);
+            if (usedbytes <= 0 || usedbytes > nUnparsed) {
+                delete di;
+            } else {
+                m_lDataItems.push_back(di);
+            }
+        }
         if (usedbytes <= 0 || usedbytes > nUnparsed) {
-            Tracer::Error("Wrong length in DataItem format for CAT%03d/I%s", cat->m_id,
-                          di->m_pDescription->m_strID.c_str());
+            Tracer::Error("Wrong length in DataItem format for CAT%03d/I%s", cat->m_id, desc->m_strID.c_str());
             errorReported = true;
             break;
         }
@@ -110,15 +125,9 @@ DataRecord::DataRecord(Category *cat, int nID, unsigned long len, const unsigned
         m_nLength -= nUnparsed;
     }
 
-    if (it != m_lDataItems.end()) {
+    if (nItem < itemDescs.size()) {
         if (errorReported == false) {
             Tracer::Error("Not enough data in record for CAT%03d", cat->m_id);
-        }
-
-        while (it != m_lDataItems.end()) {
-            DataItem *di = (DataItem *) (*it);
-            delete di;
-            it = m_lDataItems.erase(it);
         }
     } else {
         m_bFormatOK = true;
@@ -131,7 +140,7 @@ DataRecord::DataRecord(Category *cat, int nID, unsigned long len, const unsigned
             strNewResult += format("%02X ", *(data + i));
         }
         strNewResult += format("]");
-        Tracer::Error(strNewResult.c_str());
+        Tracer::Error("%s", strNewResult.c_str());
     } else {
         unsigned int i;
         m_nCrc = crc32(data, m_nLength, 1);
@@ -139,7 +148,8 @@ DataRecord::DataRecord(Category *cat, int nID, unsigned long len, const unsigned
         // build hexdata string
         m_pHexData = (char *) calloc(m_nLength  * 2 + 1 /* null */, sizeof(char));
         for (i = 0; i < m_nLength; i++) {
-            snprintf(m_pHexData + sizeof(char) * i * 2, 3, "%02X", data[i]);
+            m_pHexData[i * 2] = HEXDIGITS_UPPER[data[i] >> 4];
+            m_pHexData[i * 2 + 1] = HEXDIGITS_UPPER[data[i] & 0x0F];
         }
     }
 }
@@ -164,33 +174,110 @@ bool DataRecord::getText(std::string &strResult, std::string &strHeader, const u
         Tracer::Error("Record not parsed properly. CAT%03d len=%ld", m_pCategory->m_id, m_nLength);
         return false;
     }
+    if (formatType == CAsterixFormat::ESQL) {
+        return getSqlText(strResult, strHeader);
+    }
+    unsigned char ip[4];
+    ip[0] = (unsigned char)(m_nIP >> 24);
+    ip[1] = (unsigned char)(m_nIP >> 16);
+    ip[2] = (unsigned char)(m_nIP >> 8);
+    ip[3] = (unsigned char)(m_nIP);
 
-    std::string strNewResult;
+    // The record is written straight into strResult; if no item has anything to print, it is cut off again.
+    const std::string::size_type recordStart = strResult.length();
+    std::string &strNewResult = strResult;
 
+    // Text and JSON outputs print the FSPEC apart ("Fspec" / "fspec", from the FSPEC bytes stored when the
+    // record was parsed, m_pFSPECData) and "HexData" / "hexdata" holds only the data items after it, so the
+    // record is fspec + hexdata. In EJSONX, field "pos" values are byte offsets in this hexdata (its first
+    // byte is pos 0). XML keeps the whole record in hexdata.
+    std::string strFSPEC;
+    const char *pItemsHex = m_pHexData;
     switch (formatType) {
         case CAsterixFormat::ETxt:
-            strNewResult = format("\n-------------------------\nData Record %d", m_nID);
-            strNewResult += format("\nLen: %ld", m_nLength);
-            strNewResult += format("\nCRC: %08X", m_nCrc);
-            strNewResult += format("\nHexData: %s", m_pHexData);
+        case CAsterixFormat::EJSON:
+        case CAsterixFormat::EJSONX:
+        case CAsterixFormat::EJSONH:
+        case CAsterixFormat::EJSONE: {
+            appendHexBytes(strFSPEC, m_pFSPECData, m_nFSPECLength);
+            size_t hexLen = strlen(m_pHexData);
+            pItemsHex = m_pHexData + (strFSPEC.length() < hexLen ? strFSPEC.length() : hexLen);
+            break;
+        }
+    }
+
+    // Record header: only the fields the -LF filter keeps (Category::printsHeader, all without a filter).
+    // JSON: same text as format("{\"id\":%d,\"cat\":%d,\"length\":%ld,\"crc\":\"%08X\",\"timestamp\":%lf,
+    // \"srcip\":\"%u.%u.%u.%u\",\"fspec\":\"...\",\"hexdata\":\"...\",\"CAT%03d\":{") (-jh and -je with ",\n"
+    // between keys), written without printf because it is done for every record.
+    const size_t nHeaderFields = sizeof(RECORD_HEADER_FIELDS) / sizeof(RECORD_HEADER_FIELDS[0]);
+    switch (formatType) {
+        case CAsterixFormat::ETxt:
+            strNewResult += "\n-------------------------\nData Record";
+            if (m_pCategory->printsHeader(HDR_ID))
+                strNewResult += format(" %d", m_nID);
+            if (m_pCategory->printsHeader(HDR_LENGTH))
+                strNewResult += format("\nLen: %ld", m_nLength);
+            if (m_pCategory->printsHeader(HDR_CRC))
+                strNewResult += format("\nCRC: %08X", m_nCrc);
+            if (m_pCategory->printsHeader(HDR_SRCIP))
+                strNewResult += format("\nSource IP: %u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+            if (m_pCategory->printsHeader(HDR_FSPEC)) {
+                strNewResult += "\nFspec: ";
+                strNewResult += strFSPEC;
+            }
+            if (m_pCategory->printsHeader(HDR_HEXDATA)) {
+                strNewResult += "\nHexData: ";
+                strNewResult += pItemsHex;
+            }
             break;
         case CAsterixFormat::EJSON:
-            strNewResult = format(
-                    "{\"id\":%d,\"cat\":%d,\"length\":%ld,\"crc\":\"%08X\",\"timestamp\":%lf,\"hexdata\":\"%s\",\"CAT%03d\":{",
-                    m_nID, m_pCategory->m_id, m_nLength, m_nCrc, m_nTimestamp, m_pHexData, m_pCategory->m_id);
-            break;
+        case CAsterixFormat::EJSONX:
         case CAsterixFormat::EJSONH:
-        case CAsterixFormat::EJSONE:
-            strNewResult = format(
-                    "{\"id\":%d,\n\"cat\":%d,\n\"length\":%ld,\n\"crc\":\"%08X\",\n\"timestamp\":%lf,\n\"hexdata\":\"%s\",\n\"CAT%03d\":{\n",
-                    m_nID, m_pCategory->m_id, m_nLength, m_nCrc, m_nTimestamp, m_pHexData, m_pCategory->m_id);
+        case CAsterixFormat::EJSONE: {
+            const bool human = formatType == CAsterixFormat::EJSONH || formatType == CAsterixFormat::EJSONE;
+            bool first = true;
+            strNewResult += '{';
+            for (size_t i = 0; i < nHeaderFields; i++) {
+                unsigned bit = RECORD_HEADER_FIELDS[i].bit;
+                if (!m_pCategory->printsHeader(bit))
+                    continue;
+                if (!first)
+                    strNewResult.append(",\n", human ? 2 : 1);
+                first = false;
+                bool text = bit == HDR_CRC || bit == HDR_SRCIP || bit == HDR_FSPEC || bit == HDR_HEXDATA;
+                strNewResult += '"';
+                strNewResult += RECORD_HEADER_FIELDS[i].name;
+                strNewResult.append(text ? "\":\"" : "\":", text ? 3 : 2);
+                appendHeaderValue(strNewResult, bit, strFSPEC, pItemsHex);
+                if (text)
+                    strNewResult += '"';
+            }
+            if (!first)
+                strNewResult.append(",\n", human ? 2 : 1);
+            strNewResult.append("\"CAT", 4);
+            appendInt03(strNewResult, m_pCategory->m_id);
+            strNewResult.append(human ? "\":{\n" : "\":{", human ? 4 : 3);
             break;
+        }
         case CAsterixFormat::EXML:
         case CAsterixFormat::EXMLH: {
-            const int nXIDEFv = 1;
-            strNewResult = format(
-                    "<ASTERIX ver=\"%d\" cat=\"%d\" length=\"%ld\" crc=\"%08X\" timestamp=\"%lf\" hexdata=\"%s\">",
-                    nXIDEFv, m_pCategory->m_id, m_nLength, m_nCrc, m_nTimestamp, m_pHexData);
+            // no id and fspec in XML, and hexdata is the whole record
+            strNewResult += "<ASTERIX ver=\"1\"";
+            for (size_t i = 0; i < nHeaderFields; i++) {
+                unsigned bit = RECORD_HEADER_FIELDS[i].bit;
+                if (bit == HDR_ID || bit == HDR_FSPEC || !m_pCategory->printsHeader(bit))
+                    continue;
+                strNewResult += ' ';
+                strNewResult += RECORD_HEADER_FIELDS[i].name;
+                strNewResult += "=\"";
+                if (bit == HDR_HEXDATA)
+                    strNewResult += m_pHexData;
+                else
+                    appendHeaderValue(strNewResult, bit, strFSPEC, pItemsHex);
+                strNewResult += '"';
+            }
+            strNewResult += '>';
             break;
         }
     }
@@ -202,29 +289,36 @@ bool DataRecord::getText(std::string &strResult, std::string &strHeader, const u
     for (it = m_lDataItems.begin(); it != m_lDataItems.end(); it++) {
         DataItem *di = (DataItem *) (*it);
         if (di != NULL) {
-            if (di->getText(strNewResult, strHeader, formatType)) {
-                if (!ret) {
-                    ret = true;
-                } else {
-                    switch (formatType) {
-                        case CAsterixFormat::EJSON:
-                            strResult += ",";
-                            break;
-                        case CAsterixFormat::EJSONH:
-                        case CAsterixFormat::EJSONE:
-                            strResult += ",\n";
-                            break;
-                    }
+            const std::string::size_type itemStart = strResult.length();
+            if (ret) {
+                // separator from the previous item, removed below if this item prints nothing
+                switch (formatType) {
+                    case CAsterixFormat::EJSON:
+                    case CAsterixFormat::EJSONX:
+                        strResult += ",";
+                        break;
+                    case CAsterixFormat::EJSONH:
+                    case CAsterixFormat::EJSONE:
+                        strResult += ",\n";
+                        break;
                 }
-                strResult += strNewResult;
-                strNewResult = "";
+            }
+            if (di->getText(strNewResult, strHeader, formatType)) {
+                ret = true;
+            } else {
+                strResult.resize(itemStart);
             }
         }
+    }
+
+    if (!ret) {
+        strResult.resize(recordStart);
     }
 
     if (ret) {
         switch (formatType) {
             case CAsterixFormat::EJSON:
+            case CAsterixFormat::EJSONX:
                 strResult += "}}\n";
                 break;
             case CAsterixFormat::EJSONH:
@@ -240,6 +334,88 @@ bool DataRecord::getText(std::string &strResult, std::string &strHeader, const u
         }
     }
 
+    return ret;
+}
+
+void DataRecord::appendHeaderValue(std::string &s, unsigned bit, const std::string &strFSPEC,
+                                   const char *pItemsHex) const {
+    switch (bit) {
+        case HDR_ID:
+            appendLong(s, m_nID);
+            break;
+        case HDR_CAT:
+            appendLong(s, m_pCategory->m_id);
+            break;
+        case HDR_LENGTH:
+            appendLong(s, (long) m_nLength);
+            break;
+        case HDR_CRC:
+            appendHex32(s, m_nCrc);
+            break;
+        case HDR_TIMESTAMP:
+            appendDoubleFixed(s, m_nTimestamp, 6);
+            break;
+        case HDR_SRCIP:
+            appendIPv4(s, m_nIP);
+            break;
+        case HDR_FSPEC:
+            s += strFSPEC;
+            break;
+        case HDR_HEXDATA:
+            s += pItemsHex;
+            break;
+        default:
+            break;
+    }
+}
+
+/*
+ * -Q output: the record is a row of its category table (same header values as -j), its items fill that row
+ * and the child rows of their repetitive data; nothing is written if no item has anything to print.
+ */
+bool DataRecord::getSqlText(std::string &strResult, std::string &strHeader) {
+    // column names (rows keep pointers to them)
+    static const std::string columns[] = {"id", "cat", "length", "crc", "timestamp", "srcip", "fspec", "hexdata"};
+
+    if (m_pCategory->m_strSqlTable.empty())
+        return false; // not in the schema printed by -Q
+
+    std::string strFSPEC;
+    appendHexBytes(strFSPEC, m_pFSPECData, m_nFSPECLength);
+    size_t hexLen = strlen(m_pHexData);
+    const char *pItemsHex = m_pHexData + (strFSPEC.length() < hexLen ? strFSPEC.length() : hexLen);
+
+    SqlRecord record(&m_pCategory->m_strSqlTable);
+    for (size_t i = 0; i < sizeof(RECORD_HEADER_FIELDS) / sizeof(RECORD_HEADER_FIELDS[0]); i++) {
+        unsigned bit = RECORD_HEADER_FIELDS[i].bit;
+        if (!m_pCategory->printsHeader(bit))
+            continue; // not in the -LF filter: no column
+        std::string *v = record.addField(columns[i]);
+        bool text = bit == HDR_CRC || bit == HDR_SRCIP || bit == HDR_FSPEC || bit == HDR_HEXDATA;
+        if (text)
+            *v += '\'';
+        appendHeaderValue(*v, bit, strFSPEC, pItemsHex); // hex digits, digits and dots: nothing to escape
+        if (text)
+            *v += '\'';
+    }
+
+    bool ret = false;
+    {
+        SqlRecord::Scope scope(&record);
+        std::string unused; // items write their values to record
+        std::list<DataItem *>::iterator it;
+        for (it = m_lDataItems.begin(); it != m_lDataItems.end(); it++) {
+            DataItem *di = (DataItem *) (*it);
+            if (di != NULL && di->getText(unused, strHeader, CAsterixFormat::ESQL)) {
+                ret = true;
+            }
+            unused.clear();
+        }
+    }
+
+    if (ret) {
+        record.render(strResult);
+    }
     return ret;
 }
 
