@@ -3,6 +3,37 @@ import unittest
 
 
 class AsterixParseTest(unittest.TestCase):
+    def test_ParseCAT034MessageTypes(self):
+        # Four records with I034/010 and I034/000, one per message type
+        data = bytes.fromhex(
+            "22 00 13 C0 19 C9 04 C0 19 C9 05 C0 19 C9 06 C0 19 C9 07"
+        )
+        packets = asterix.parse(data)
+
+        self.assertEqual(
+            [(p["I000"]["MsgTyp"]["val"], p["I000"]["MsgTyp"]["meaning"]) for p in packets],
+            [(4, "Jamming Strobe message"),
+             (5, "Solar Storm message"),
+             (6, "SSR Jamming Strobe message"),
+             (7, "Mode S Jamming Strobe message")])
+
+    def test_ParseCAT034MessageCountTypes(self):
+        # One record with I034/010, I034/000 and I034/070, which has five counters
+        data = bytes.fromhex(
+            "22 00 13 C1 80 19 C9 01 05 80 05 88 05 90 05 98 05 A0 05"
+        )
+        packets = asterix.parse(data)
+
+        self.assertEqual(len(packets), 1)
+        self.assertEqual([c["counter"]["val"] for c in packets[0]["I070"]], [5] * 5)
+        self.assertEqual(
+            [(c["TYP"]["val"], c["TYP"]["meaning"]) for c in packets[0]["I070"]],
+            [(16, "Filter for PSR+Enhanced Surveillance + all SSR/Mode S data"),
+             (17, "Re-Interrogations (per sector)"),
+             (18, "BDS Swap and wrong DF replies (per sector)"),
+             (19, "Mode A/C FRUIT (per sector)"),
+             (20, "Mode S FRUIT (per sector)")])
+
     def test_ParseCAT048(self):
         sample_filename = asterix.get_sample_file('cat048.raw')
         with open(sample_filename, "rb") as f:
